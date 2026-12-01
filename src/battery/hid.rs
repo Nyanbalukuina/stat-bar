@@ -1,6 +1,9 @@
+mod drivers;
+mod io;
+
 use super::{DeviceSet, Kind, Level, Reading, classify, property, property_text};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ptr::{null, null_mut},
 };
 use windows_sys::{
@@ -49,6 +52,7 @@ pub fn read(readings: &mut BTreeMap<String, Reading>) {
         return;
     }
     let set = DeviceSet(set);
+    let mut hidpp_containers = BTreeSet::new();
     for index in 0.. {
         let mut interface = SP_DEVICE_INTERFACE_DATA {
             cbSize: size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
@@ -58,7 +62,7 @@ pub fn read(readings: &mut BTreeMap<String, Reading>) {
         {
             break;
         }
-        if let Some(reading) = try_read(&set, &interface, readings) {
+        if let Some(reading) = try_read(&set, &interface, readings, &mut hidpp_containers) {
             readings.insert(reading.id.clone(), reading);
         }
     }
@@ -67,7 +71,8 @@ pub fn read(readings: &mut BTreeMap<String, Reading>) {
 fn try_read(
     set: &DeviceSet,
     interface: &SP_DEVICE_INTERFACE_DATA,
-    readings: &BTreeMap<String, Reading>,
+    readings: &mut BTreeMap<String, Reading>,
+    hidpp_containers: &mut BTreeSet<String>,
 ) -> Option<Reading> {
     let mut required = 0;
     unsafe {
@@ -133,11 +138,10 @@ fn try_read(
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
         });
-    let id = format!("hid:{}", container.unwrap_or(path_text));
-    if readings.contains_key(&id) {
+    let id = format!("hid:{}", container.as_deref().unwrap_or(&path_text));
+    if hidpp_containers.contains(&id) {
         return None;
     }
-
     let handle = unsafe {
         CreateFileW(
             path,
@@ -162,8 +166,33 @@ fn try_read(
     if unsafe { HidP_GetCaps(descriptor.0, &mut caps) } != HIDP_STATUS_SUCCESS {
         return None;
     }
-    // Only the Windows generic-device Battery Strength usage, on peripheral
-    // collections with a known purpose. Do not issue vendor output reports.
+    if path_text.contains("vid_046d&pid_")
+        && let Some(paired) = drivers::read_logitech(path, &path_text, &id, &caps)
+        && !paired.is_empty()
+    {
+        readings.remove(&id);
+        hidpp_containers.insert(id);
+        for reading in paired {
+            readings.entry(reading.id.clone()).or_insert(reading);
+        }
+        return None;
+    }
+    if readings.contains_key(&id) {
+        return None;
+    }
+    if let Some((name, kind, level, charging)) =
+        drivers::battery(&file, path, &path_text, &id, &caps)
+    {
+        return Some(Reading {
+            id,
+            name: name.into(),
+            kind,
+            level: Level::Percent(level),
+            charging,
+        });
+    }
+
+    // Only read Battery Strength on standard collections with a known purpose.
     let mut name = [0_u16; 128];
     let name = if unsafe {
         HidD_GetProductString(file.0, name.as_mut_ptr().cast(), size_of_val(&name) as u32)

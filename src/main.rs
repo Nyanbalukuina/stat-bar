@@ -24,7 +24,8 @@ fn main() -> std::process::ExitCode {
                 for (key, name) in gpu.names() {
                     println!("GPU {name}: {:?}", gpu.read(Some(&key)));
                 }
-                println!("Peripheral batteries: {:?}", battery::Sampler::new().read());
+                let batteries = battery::Sampler::new().read();
+                println!("Peripheral batteries: {batteries:?}");
                 println!("CPU temperature: {:?}", metrics::cpu_temperature());
                 println!("Taskbars: {:?}", ui::taskbar::find());
                 return std::process::ExitCode::SUCCESS;
