@@ -19,8 +19,8 @@ pub enum Corner {
 #[serde(default)]
 pub struct Settings {
     pub corner: Corner,
-    pub taskbar: bool,
-    pub taskbar_batteries: bool,
+    pub taskbar_performance: bool,
+    pub taskbar_battery: bool,
     pub fps: bool,
     pub gpu: Option<String>,
     pub hidden_devices: BTreeSet<String>,
@@ -30,13 +30,27 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             corner: Corner::TopLeft,
-            taskbar: false,
-            taskbar_batteries: true,
+            taskbar_performance: false,
+            taskbar_battery: false,
             fps: true,
             gpu: None,
             hidden_devices: BTreeSet::new(),
         }
     }
+}
+
+impl Settings {
+    pub fn shows_taskbar(&self) -> bool {
+        self.taskbar_performance || self.taskbar_battery
+    }
+}
+
+#[derive(Deserialize)]
+struct StoredSettings {
+    #[serde(flatten)]
+    settings: Settings,
+    taskbar: Option<bool>,
+    taskbar_batteries: Option<bool>,
 }
 
 fn local_app_data() -> io::Result<PathBuf> {
@@ -62,7 +76,15 @@ fn load_from(root: &std::path::Path) -> Settings {
     };
     bytes
         .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .and_then(|bytes| serde_json::from_slice::<StoredSettings>(&bytes).ok())
+        .map(|stored| {
+            let mut settings = stored.settings;
+            if let Some(enabled) = stored.taskbar {
+                settings.taskbar_performance = enabled;
+                settings.taskbar_battery = enabled && stored.taskbar_batteries.unwrap_or(true);
+            }
+            settings
+        })
         .unwrap_or_default()
 }
 
@@ -104,6 +126,16 @@ mod tests {
         fs::create_dir_all(current.parent().unwrap())?;
         fs::write(&legacy, r#"{"corner":"bottom-right","taskbar":true}"#)?;
         let inherited = load_from(&root);
+        fs::write(&current, r#"{"taskbar":true,"taskbar_batteries":false}"#)?;
+        let legacy_performance_only = load_from(&root);
+        fs::write(&current, r#"{"taskbar":false,"taskbar_batteries":true}"#)?;
+        let legacy_disabled = load_from(&root);
+        let battery_only = Settings {
+            taskbar_battery: true,
+            ..Default::default()
+        };
+        fs::write(&current, serde_json::to_vec(&battery_only)?)?;
+        let restored_battery_only = load_from(&root);
         fs::write(&current, r#"{"corner":"top-right"}"#)?;
         let saved = load_from(&root);
         fs::remove_file(&legacy)?;
@@ -112,9 +144,15 @@ mod tests {
         fs::remove_dir(current.parent().unwrap())?;
         fs::remove_dir(&root)?;
         assert_eq!(inherited.corner, Corner::BottomRight);
-        assert!(inherited.taskbar);
+        assert!(inherited.taskbar_performance);
+        assert!(inherited.taskbar_battery);
+        assert!(legacy_performance_only.taskbar_performance);
+        assert!(!legacy_performance_only.taskbar_battery);
+        assert!(!legacy_disabled.shows_taskbar());
+        assert!(!restored_battery_only.taskbar_performance);
+        assert!(restored_battery_only.taskbar_battery);
         assert_eq!(saved.corner, Corner::TopRight);
-        assert!(!saved.taskbar);
+        assert!(!saved.shows_taskbar());
         Ok(())
     }
 }

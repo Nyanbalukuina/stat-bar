@@ -81,7 +81,7 @@ struct MeasureKey {
     area: Area,
     dpi: u32,
     corner: Option<Corner>,
-    labels: [String; 4],
+    labels: Option<[String; 4]>,
     batteries: Vec<battery::Reading>,
 }
 
@@ -198,7 +198,8 @@ pub fn run(demo: bool, smoke: bool) -> io::Result<()> {
         settings::load()
     };
     if demo || smoke {
-        options.taskbar = true;
+        options.taskbar_performance = true;
+        options.taskbar_battery = true;
     }
     let initial = if demo || smoke {
         Snapshot {
@@ -230,7 +231,7 @@ pub fn run(demo: bool, smoke: bool) -> io::Result<()> {
     periodic(&stop, &snapshot, Duration::from_millis(850), {
         let options = options.clone();
         move |snapshot| {
-            if options.lock().unwrap().taskbar {
+            if options.lock().unwrap().shows_taskbar() {
                 let previous = snapshot.lock().unwrap().taskbars.clone();
                 let taskbars = taskbar::refresh(&previous);
                 snapshot.lock().unwrap().taskbars = taskbars;
@@ -514,7 +515,8 @@ impl App {
             self.corner
                 .update_corner(options.corner, &labels, &batteries);
         }
-        let placements: Vec<_> = if options.taskbar {
+        let shows_taskbar = options.shows_taskbar();
+        let placements: Vec<_> = if shows_taskbar {
             snapshot
                 .taskbars
                 .into_iter()
@@ -524,7 +526,7 @@ impl App {
             Vec::new()
         };
         self.taskbar_panels.retain(|&key, panel| {
-            if !options.taskbar || unsafe { IsWindow(panel.parent) } == 0 {
+            if !shows_taskbar || unsafe { IsWindow(panel.parent) } == 0 {
                 panel.detach();
                 return false;
             }
@@ -533,7 +535,8 @@ impl App {
             }
             true
         });
-        let batteries = if options.taskbar_batteries {
+        let labels = options.taskbar_performance.then_some(&labels);
+        let batteries = if options.taskbar_battery {
             &batteries[..]
         } else {
             &[]
@@ -541,7 +544,7 @@ impl App {
         for (parent, area) in placements {
             let panel = self.taskbar_panels.entry(parent as usize).or_default();
             if panel.attach(parent) {
-                panel.update_taskbar(area, &labels, batteries, self.taskbar_ink);
+                panel.update_taskbar(area, labels, batteries, self.taskbar_ink);
             }
         }
     }
@@ -549,8 +552,8 @@ impl App {
 
 enum Action {
     Corner(Corner),
-    Taskbar,
-    TaskbarBatteries,
+    TaskbarPerformance,
+    TaskbarBattery,
     Fps,
     Gpu(Option<String>),
     Device(String),
@@ -634,12 +637,18 @@ fn menu() {
         );
     }
     menu.separator();
-    menu.item("Taskbar", Some(options.taskbar), Action::Taskbar);
+    menu.caption("Taskbar");
     menu.item(
-        "Taskbar batteries",
-        Some(options.taskbar_batteries),
-        Action::TaskbarBatteries,
+        "Performance",
+        Some(options.taskbar_performance),
+        Action::TaskbarPerformance,
     );
+    menu.item(
+        "Battery",
+        Some(options.taskbar_battery),
+        Action::TaskbarBattery,
+    );
+    menu.separator();
     menu.item("FPS capture", Some(options.fps), Action::Fps);
     menu.caption(&snapshot.fps_status.replace('&', "&&"));
     if !snapshot.gpu_options.is_empty() {
@@ -714,10 +723,10 @@ fn apply(action: Action) {
             let mut settings = app.options.lock().unwrap();
             match action {
                 Action::Corner(corner) => settings.corner = corner,
-                Action::Taskbar => settings.taskbar = !settings.taskbar,
-                Action::TaskbarBatteries => {
-                    settings.taskbar_batteries = !settings.taskbar_batteries
+                Action::TaskbarPerformance => {
+                    settings.taskbar_performance = !settings.taskbar_performance
                 }
+                Action::TaskbarBattery => settings.taskbar_battery = !settings.taskbar_battery,
                 Action::Fps => settings.fps = !settings.fps,
                 Action::Gpu(value) => settings.gpu = value,
                 Action::Device(id) => {
@@ -874,14 +883,14 @@ impl Panel {
         area: Area,
         dpi: u32,
         corner: Option<Corner>,
-        labels: &[String; 4],
+        labels: Option<&[String; 4]>,
         batteries: &[&battery::Reading],
     ) -> bool {
         let key = MeasureKey {
             area,
             dpi,
             corner,
-            labels: labels.clone(),
+            labels: labels.cloned(),
             batteries: batteries.iter().map(|reading| (*reading).clone()).collect(),
         };
         if self.measured.as_ref() == Some(&key) {
@@ -934,7 +943,7 @@ impl Panel {
             return;
         }
         let dpi = unsafe { GetDpiForSystem() }.max(96);
-        if !self.needs_measure(screen.into(), dpi, Some(corner), labels, batteries) {
+        if !self.needs_measure(screen.into(), dpi, Some(corner), Some(labels), batteries) {
             return;
         }
         let height = scaled(13, dpi);
@@ -1006,10 +1015,14 @@ impl Panel {
     fn update_taskbar(
         &mut self,
         area: Area,
-        labels: &[String; 4],
+        labels: Option<&[String; 4]>,
         batteries: &[&battery::Reading],
         foreground: u8,
     ) {
+        if labels.is_none() && batteries.is_empty() {
+            self.hide();
+            return;
+        }
         let dpi = unsafe { GetDpiForWindow(self.parent) }.max(96);
         if !self.needs_measure(area, dpi, None, labels, batteries) {
             return;
@@ -1026,29 +1039,31 @@ impl Panel {
             self.measured = None;
             return;
         };
-        let first = canvas
-            .width("■CPU：100%,150℃", false)
-            .max(canvas.width(&labels[0], false))
-            .max(canvas.width(&labels[2], false));
-        let second = canvas
-            .width("■GPU：100%,200℃", false)
-            .max(canvas.width(&labels[1], false))
-            .max(canvas.width(&labels[3], false));
-        let base = first + second + pad * 3;
-        if base > area.width() {
-            self.hide();
-            return;
-        }
         let mut lines = Vec::new();
-        for (index, text) in labels.iter().enumerate() {
-            lines.push(Draw {
-                text: text.clone(),
-                icon: false,
-                x: if index % 2 == 0 { pad } else { first + pad * 2 },
-                y: y + (index / 2) as i32 * row,
-            });
+        let mut width = 0;
+        if let Some(labels) = labels {
+            let first = canvas
+                .width("■CPU：100%,150℃", false)
+                .max(canvas.width(&labels[0], false))
+                .max(canvas.width(&labels[2], false));
+            let second = canvas
+                .width("■GPU：100%,200℃", false)
+                .max(canvas.width(&labels[1], false))
+                .max(canvas.width(&labels[3], false));
+            width = first + second + pad * 3;
+            if width > area.width() {
+                self.hide();
+                return;
+            }
+            for (index, text) in labels.iter().enumerate() {
+                lines.push(Draw {
+                    text: text.clone(),
+                    icon: false,
+                    x: if index % 2 == 0 { pad } else { first + pad * 2 },
+                    y: y + (index / 2) as i32 * row,
+                });
+            }
         }
-        let mut width = base;
         for device in batteries {
             let icon = device.kind.glyph();
             let icon_width = canvas.width(icon, true).max(height);
@@ -1073,6 +1088,10 @@ impl Panel {
                 icon: false,
             });
             width += required;
+        }
+        if lines.is_empty() {
+            self.hide();
+            return;
         }
         let bounds = Area {
             left: area.right - width,
