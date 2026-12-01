@@ -20,11 +20,11 @@ cargo run --locked
 .\package.ps1
 ```
 
-Windows x64 の ZIP を `dist` に作成します。PresentMon 2.6.0 は必要に応じて公式リリースからダウンロードし、ハッシュを検証します。既に入手済みの場合は `-PresentMonPath` で指定できます。配布 ZIP を展開して `StatBar.exe` を起動してください。
+Windows x64 用の `StatBar-<version>-windows-x64.exe` を `dist` に作成します。配布ファイルをそのまま起動できます。配布 EXE を `--licenses` 付きで実行すると、現在のフォルダーにライセンス通知の `StatBar-licenses.zip` を出力できます。
 
 ## 対応範囲
 
-- FPS は PresentMon が取得できるゲームの Present 間隔を使用します。権限などで取得できない場合はトレイのメニューで状態を確認できます。開発時に FPS を試すには、検証済みの `PresentMon-2.6.0-x64.exe` を `tools` に置くか、実行ファイルと同じフォルダーに `PresentMon.exe` を置きます。
+- FPS は StatBar が Windows の ETW を使って取得します。対象は最前面のアプリの DXGI（Direct3D 10～12）または Direct3D 9 の Present です。表示値はアプリがフレームを提示する頻度です。権限不足などで取得できない場合は、通知領域の **FPS capture** の下に理由が表示されます。
 - NVIDIA は NVML、AMD は ADLX を使用します。CPU 温度は LibreHardwareMonitor が WMI に公開する対応センサーを読みます。取得できない場合は使用率のみ表示します。
 - 周辺機器は Windows が残量を認識する Bluetooth 機器、標準 Battery Service を利用できる BLE 機器、対応コントローラー、標準 HID のバッテリー情報を提供する機器が対象です。対応する USB レシーバーや USB 直結機器にはメーカー固有の残量照会も行います。
 - 通知領域メニューの **Taskbar** で **Performance** と **Battery** を個別にオンにできます。**Battery** だけを選ぶと、タスクバーの空き幅をバッテリー表示に使います。表示位置は、横向きのタスクバーの通知領域または時計の左側です。サブモニターには、Windows のタスクバー設定で「すべてのディスプレイにタスクバーを表示する」を有効にすると表示できます。背景は透明で、文字とアイコンの色は Windows のライト／ダーク設定に合わせます。バッテリーは空き幅に収まる機器まで表示します。

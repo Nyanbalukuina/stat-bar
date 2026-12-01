@@ -15,6 +15,19 @@ fn main() -> std::process::ExitCode {
         match argument.as_str() {
             "--demo" => demo = true,
             "--smoke-ui" => smoke = true,
+            #[cfg(statbar_portable)]
+            "--licenses" => {
+                return match std::fs::write(
+                    "StatBar-licenses.zip",
+                    include_bytes!(env!("STATBAR_LICENSE_ARCHIVE")),
+                ) {
+                    Ok(()) => std::process::ExitCode::SUCCESS,
+                    Err(error) => {
+                        win::show_error(&format!("License export failed: {error}"));
+                        std::process::ExitCode::FAILURE
+                    }
+                };
+            }
             "--probe" => {
                 let mut system = metrics::SystemSampler::default();
                 let _ = system.read();
@@ -28,6 +41,9 @@ fn main() -> std::process::ExitCode {
                 println!("Peripheral batteries: {batteries:?}");
                 println!("CPU temperature: {:?}", metrics::cpu_temperature());
                 println!("Taskbars: {:?}", ui::taskbar::find());
+                let mut capture = fps::Capture::default();
+                capture.set_enabled(true);
+                println!("FPS capture: {}", capture.read().1);
                 return std::process::ExitCode::SUCCESS;
             }
             _ => return std::process::ExitCode::FAILURE,
