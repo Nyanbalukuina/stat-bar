@@ -1160,26 +1160,27 @@ impl Panel {
         let mut lines = Vec::new();
         let mut width = 0;
         if let Some(labels) = labels {
-            let first = canvas
-                .width("■CPU 100%,150℃", false)
-                .max(canvas.width(&labels[0], false))
-                .max(canvas.width(&labels[2], false));
-            let second = canvas
-                .width("■GPU 100%,200℃", false)
-                .max(canvas.width(&labels[1], false))
-                .max(canvas.width(&labels[3], false));
-            width = first + second + pad * 3;
+            let [fps, gpu, cpu, ram] = labels;
+            let left_width = ["■FPS 999", "■RAM 100%", fps, ram]
+                .iter()
+                .map(|text| canvas.width(text, false))
+                .max()
+                .unwrap_or_default();
+            let right_x = pad + left_width + canvas.width(" ", false);
+            for (index, (left, right)) in [(fps, gpu), (ram, cpu)].into_iter().enumerate() {
+                width = width.max(right_x + canvas.width(right, false) + pad);
+                for (text, x) in [(left, pad), (right, right_x)] {
+                    lines.push(Draw {
+                        text: text.clone(),
+                        icon: false,
+                        x,
+                        y: y + index as i32 * row,
+                    });
+                }
+            }
             if width > area.width() {
                 self.hide();
                 return;
-            }
-            for (index, text) in labels.iter().enumerate() {
-                lines.push(Draw {
-                    text: text.clone(),
-                    icon: false,
-                    x: if index % 2 == 0 { pad } else { first + pad * 2 },
-                    y: y + (index / 2) as i32 * row,
-                });
             }
         }
         for device in batteries {
