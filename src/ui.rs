@@ -80,7 +80,7 @@ struct Panel {
 struct MeasureKey {
     area: Area,
     dpi: u32,
-    corner: Option<Corner>,
+    ribbon: Option<(Corner, bool)>,
     labels: Option<[String; 4]>,
     batteries: Vec<battery::Reading>,
 }
@@ -118,14 +118,14 @@ impl Snapshot {
             .temperature
             .map_or(String::new(), |value| format!(",{value}℃"));
         [
-            format!("■FPS：{}", value(self.fps)),
+            format!("■FPS {}", value(self.fps)),
             format!(
-                "■GPU：{}%,{}℃",
+                "■GPU {}%,{}℃",
                 value(self.gpu.usage),
                 value(self.gpu.temperature)
             ),
-            format!("■CPU：{}%{cpu_temperature}", value(self.system.cpu)),
-            format!("■RAM：{}%", value(self.system.ram)),
+            format!("■CPU {}%{cpu_temperature}", value(self.system.cpu)),
+            format!("■RAM {}%", value(self.system.ram)),
         ]
     }
 }
@@ -512,8 +512,12 @@ impl App {
         if options.corner == Corner::Hidden {
             self.corner.hide();
         } else {
-            self.corner
-                .update_corner(options.corner, &labels, &batteries);
+            self.corner.update_corner(
+                options.corner,
+                options.ribbon_single_line,
+                &labels,
+                &batteries,
+            );
         }
         let shows_taskbar = options.shows_taskbar();
         let placements: Vec<_> = if shows_taskbar {
@@ -552,6 +556,7 @@ impl App {
 
 enum Action {
     Corner(Corner),
+    RibbonSingleLine,
     TaskbarPerformance,
     TaskbarBattery,
     Fps,
@@ -636,6 +641,11 @@ fn menu() {
             Action::Corner(corner),
         );
     }
+    menu.item(
+        "Single line",
+        Some(options.ribbon_single_line),
+        Action::RibbonSingleLine,
+    );
     menu.separator();
     menu.caption("Taskbar");
     menu.item(
@@ -723,6 +733,9 @@ fn apply(action: Action) {
             let mut settings = app.options.lock().unwrap();
             match action {
                 Action::Corner(corner) => settings.corner = corner,
+                Action::RibbonSingleLine => {
+                    settings.ribbon_single_line = !settings.ribbon_single_line
+                }
                 Action::TaskbarPerformance => {
                     settings.taskbar_performance = !settings.taskbar_performance
                 }
@@ -814,6 +827,64 @@ impl Canvas {
         }
         size.cx
     }
+
+    fn digit_width(&self) -> i32 {
+        ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+            .iter()
+            .map(|digit| self.width(digit, false))
+            .max()
+            .unwrap_or_default()
+    }
+
+    fn number_width(&self, text: &str, digit_width: i32) -> i32 {
+        let suffix = text.trim_start_matches(|ch: char| ch.is_ascii_digit() || ch == '-');
+        let width = self.width(text, false);
+        if suffix == text {
+            return width;
+        }
+        let sign_width = if text.starts_with('-') && !text.starts_with("--") {
+            self.width("-", false)
+        } else {
+            0
+        };
+        width.max(2 * digit_width + sign_width + self.width(suffix, false))
+    }
+
+    fn glyph_center_twice(&self, text: &str, icon: bool) -> Option<i32> {
+        let transform = MAT2 {
+            eM11: FIXED { fract: 0, value: 1 },
+            eM22: FIXED { fract: 0, value: 1 },
+            ..Default::default()
+        };
+        let mut metrics = TEXTMETRICW::default();
+        let previous = unsafe { SelectObject(self.dc, if icon { self.icon } else { self.normal }) };
+        let measured = unsafe { GetTextMetricsW(self.dc, &mut metrics) } != 0;
+        let mut top = i32::MAX;
+        let mut bottom = i32::MIN;
+        if measured {
+            for character in text.encode_utf16() {
+                let mut glyph = GLYPHMETRICS::default();
+                let result = unsafe {
+                    GetGlyphOutlineW(
+                        self.dc,
+                        character.into(),
+                        GGO_METRICS,
+                        &mut glyph,
+                        0,
+                        null_mut(),
+                        &transform,
+                    )
+                };
+                if result != GDI_ERROR as u32 && glyph.gmBlackBoxY > 0 {
+                    let glyph_top = metrics.tmAscent - glyph.gmptGlyphOrigin.y;
+                    top = top.min(glyph_top);
+                    bottom = bottom.max(glyph_top + glyph.gmBlackBoxY as i32);
+                }
+            }
+        }
+        unsafe { SelectObject(self.dc, previous) };
+        (top < bottom).then(|| top + bottom)
+    }
 }
 
 impl Drop for Canvas {
@@ -882,14 +953,14 @@ impl Panel {
         &mut self,
         area: Area,
         dpi: u32,
-        corner: Option<Corner>,
+        ribbon: Option<(Corner, bool)>,
         labels: Option<&[String; 4]>,
         batteries: &[&battery::Reading],
     ) -> bool {
         let key = MeasureKey {
             area,
             dpi,
-            corner,
+            ribbon,
             labels: labels.cloned(),
             batteries: batteries.iter().map(|reading| (*reading).clone()).collect(),
         };
@@ -934,6 +1005,7 @@ impl Panel {
     fn update_corner(
         &mut self,
         corner: Corner,
+        single_line: bool,
         labels: &[String; 4],
         batteries: &[&battery::Reading],
     ) {
@@ -943,7 +1015,13 @@ impl Panel {
             return;
         }
         let dpi = unsafe { GetDpiForSystem() }.max(96);
-        if !self.needs_measure(screen.into(), dpi, Some(corner), Some(labels), batteries) {
+        if !self.needs_measure(
+            screen.into(),
+            dpi,
+            Some((corner, single_line)),
+            Some(labels),
+            batteries,
+        ) {
             return;
         }
         let height = scaled(13, dpi);
@@ -953,41 +1031,81 @@ impl Panel {
             self.measured = None;
             return;
         };
-        let mut lines = vec![Draw {
-            text: labels.join("｜"),
-            x: padding,
-            y: padding,
-            icon: false,
-        }];
-        let mut secondary = String::new();
+        let digit_width = canvas.digit_width();
+        let mut lines = Vec::new();
+        let mut performance_right = padding;
+        for (index, label) in labels.iter().enumerate() {
+            if index > 0 {
+                performance_right += canvas.width(" ", false);
+            }
+            let mut parts = label.split_inclusive(' ');
+            if let Some(prefix) = parts.next() {
+                let width = canvas.width(prefix, false);
+                lines.push(Draw {
+                    text: prefix.into(),
+                    x: performance_right,
+                    y: padding,
+                    icon: false,
+                });
+                performance_right += width;
+            }
+            // Usage and temperature occupy separate slots in the same metric.
+            for value in parts.flat_map(|part| part.split_inclusive(',')) {
+                performance_right += canvas.number_width(value, digit_width);
+                lines.push(Draw {
+                    text: value.into(),
+                    x: performance_right - canvas.width(value, false),
+                    y: padding,
+                    icon: false,
+                });
+            }
+        }
+        let performance_count = lines.len();
+        let available_width = screen.right - screen.left;
+        let (mut battery_right, battery_y) = if single_line {
+            (performance_right, padding)
+        } else {
+            (padding, padding + line)
+        };
         for item in batteries {
-            let next = format!("■{}：{}", item.kind.label(), item.text());
-            let candidate = if secondary.is_empty() {
-                next
-            } else {
-                format!("{secondary}｜{next}")
-            };
-            if canvas.width(&candidate, false) + 2 * padding > screen.right - screen.left {
+            let icon = item.kind.glyph();
+            let text = item.text();
+            let x = battery_right
+                + if single_line || lines.len() > performance_count {
+                    2 * padding
+                } else {
+                    0
+                };
+            let text_x = x + canvas.width(icon, true).max(height) + padding;
+            let right = text_x + canvas.number_width(&text, digit_width);
+            if right + padding > available_width {
                 break;
             }
-            secondary = candidate;
-        }
-        if !secondary.is_empty() {
+            let icon_offset = canvas
+                .glyph_center_twice(&text, false)
+                .zip(canvas.glyph_center_twice(icon, true))
+                .map_or(0, |(text, icon)| (text - icon).div_euclid(2));
             lines.push(Draw {
-                text: secondary,
-                x: padding,
-                y: padding + line,
+                text: icon.into(),
+                x,
+                y: battery_y + icon_offset,
+                icon: true,
+            });
+            lines.push(Draw {
+                x: right - canvas.width(&text, false),
+                text,
+                y: battery_y,
                 icon: false,
             });
+            battery_right = right;
         }
-        let width = (lines
-            .iter()
-            .map(|item| canvas.width(&item.text, false))
-            .max()
-            .unwrap_or(0)
-            + 2 * padding)
-            .min(screen.right - screen.left);
-        let height_px = line * lines.len() as i32 + 2 * padding;
+        let width = (performance_right.max(battery_right) + padding).min(available_width);
+        let rows = if !single_line && lines.len() > performance_count {
+            2
+        } else {
+            1
+        };
+        let height_px = line * rows + 2 * padding;
         let x = if matches!(corner, Corner::TopRight | Corner::BottomRight) {
             screen.right - width
         } else {
@@ -1043,11 +1161,11 @@ impl Panel {
         let mut width = 0;
         if let Some(labels) = labels {
             let first = canvas
-                .width("■CPU：100%,150℃", false)
+                .width("■CPU 100%,150℃", false)
                 .max(canvas.width(&labels[0], false))
                 .max(canvas.width(&labels[2], false));
             let second = canvas
-                .width("■GPU：100%,200℃", false)
+                .width("■GPU 100%,200℃", false)
                 .max(canvas.width(&labels[1], false))
                 .max(canvas.width(&labels[3], false));
             width = first + second + pad * 3;
@@ -1150,6 +1268,26 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ribbon_reserves_the_same_width_for_single_and_double_digit_readings() {
+        let canvas = Canvas::new(null_mut(), 13, CLEARTYPE_QUALITY).unwrap();
+        let digit = canvas.digit_width();
+        assert!(digit > 0);
+        for (single, double) in [
+            ("9", "10"),
+            ("9%,", "10%,"),
+            ("9℃", "10℃"),
+            ("9% ⚡", "10% ⚡"),
+        ] {
+            assert_eq!(
+                canvas.number_width(single, digit),
+                canvas.number_width(double, digit)
+            );
+        }
+        assert!(canvas.number_width("100%", digit) >= canvas.width("100%", false));
+    }
+
     #[test]
     fn missing_cpu_temperature_is_omitted() {
         let mut snapshot = Snapshot {
@@ -1159,8 +1297,8 @@ mod tests {
             },
             ..Default::default()
         };
-        assert_eq!(snapshot.labels()[2], "■CPU：24%");
+        assert_eq!(snapshot.labels()[2], "■CPU 24%");
         snapshot.temperature = Some(65);
-        assert_eq!(snapshot.labels()[2], "■CPU：24%,65℃");
+        assert_eq!(snapshot.labels()[2], "■CPU 24%,65℃");
     }
 }

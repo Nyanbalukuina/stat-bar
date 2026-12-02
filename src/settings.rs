@@ -19,6 +19,7 @@ pub enum Corner {
 #[serde(default)]
 pub struct Settings {
     pub corner: Corner,
+    pub ribbon_single_line: bool,
     pub taskbar_performance: bool,
     pub taskbar_battery: bool,
     pub fps: bool,
@@ -30,6 +31,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             corner: Corner::TopLeft,
+            ribbon_single_line: false,
             taskbar_performance: false,
             taskbar_battery: false,
             fps: true,
@@ -132,6 +134,7 @@ mod tests {
         let legacy_disabled = load_from(&root);
         let battery_only = Settings {
             taskbar_battery: true,
+            ribbon_single_line: true,
             ..Default::default()
         };
         fs::write(&current, serde_json::to_vec(&battery_only)?)?;
@@ -144,6 +147,7 @@ mod tests {
         fs::remove_dir(current.parent().unwrap())?;
         fs::remove_dir(&root)?;
         assert_eq!(inherited.corner, Corner::BottomRight);
+        assert!(!inherited.ribbon_single_line);
         assert!(inherited.taskbar_performance);
         assert!(inherited.taskbar_battery);
         assert!(legacy_performance_only.taskbar_performance);
@@ -151,6 +155,7 @@ mod tests {
         assert!(!legacy_disabled.shows_taskbar());
         assert!(!restored_battery_only.taskbar_performance);
         assert!(restored_battery_only.taskbar_battery);
+        assert!(restored_battery_only.ribbon_single_line);
         assert_eq!(saved.corner, Corner::TopRight);
         assert!(!saved.shows_taskbar());
         Ok(())
