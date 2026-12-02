@@ -850,6 +850,37 @@ impl Canvas {
         width.max(2 * digit_width + sign_width + self.width(suffix, false))
     }
 
+    fn push_metric(
+        &self,
+        lines: &mut Vec<Draw>,
+        label: &str,
+        mut x: i32,
+        y: i32,
+        digit: i32,
+    ) -> i32 {
+        let mut parts = label.split_inclusive(' ');
+        if let Some(prefix) = parts.next() {
+            lines.push(Draw {
+                text: prefix.into(),
+                x,
+                y,
+                icon: false,
+            });
+            x += self.width(prefix, false);
+        }
+        // Usage and temperature occupy separate slots in the same metric.
+        for value in parts.flat_map(|part| part.split_inclusive(',')) {
+            x += self.number_width(value, digit);
+            lines.push(Draw {
+                text: value.into(),
+                x: x - self.width(value, false),
+                y,
+                icon: false,
+            });
+        }
+        x
+    }
+
     fn glyph_center_twice(&self, text: &str, icon: bool) -> Option<i32> {
         let transform = MAT2 {
             eM11: FIXED { fract: 0, value: 1 },
@@ -1038,27 +1069,8 @@ impl Panel {
             if index > 0 {
                 performance_right += canvas.width(" ", false);
             }
-            let mut parts = label.split_inclusive(' ');
-            if let Some(prefix) = parts.next() {
-                let width = canvas.width(prefix, false);
-                lines.push(Draw {
-                    text: prefix.into(),
-                    x: performance_right,
-                    y: padding,
-                    icon: false,
-                });
-                performance_right += width;
-            }
-            // Usage and temperature occupy separate slots in the same metric.
-            for value in parts.flat_map(|part| part.split_inclusive(',')) {
-                performance_right += canvas.number_width(value, digit_width);
-                lines.push(Draw {
-                    text: value.into(),
-                    x: performance_right - canvas.width(value, false),
-                    y: padding,
-                    icon: false,
-                });
-            }
+            performance_right =
+                canvas.push_metric(&mut lines, label, performance_right, padding, digit_width);
         }
         let performance_count = lines.len();
         let available_width = screen.right - screen.left;
@@ -1157,27 +1169,21 @@ impl Panel {
             self.measured = None;
             return;
         };
+        let digit_width = canvas.digit_width();
         let mut lines = Vec::new();
         let mut width = 0;
         if let Some(labels) = labels {
             let [fps, gpu, cpu, ram] = labels;
-            let left_width = ["■FPS 999", "■RAM 100%", fps, ram]
-                .iter()
-                .map(|text| canvas.width(text, false))
-                .max()
-                .unwrap_or_default();
-            let right_x = pad + left_width + canvas.width(" ", false);
-            for (index, (left, right)) in [(fps, gpu), (ram, cpu)].into_iter().enumerate() {
-                width = width.max(right_x + canvas.width(right, false) + pad);
-                for (text, x) in [(left, pad), (right, right_x)] {
-                    lines.push(Draw {
-                        text: text.clone(),
-                        icon: false,
-                        x,
-                        y: y + index as i32 * row,
-                    });
-                }
-            }
+            let left_right = canvas
+                .push_metric(&mut lines, fps, pad, y, digit_width)
+                .max(canvas.push_metric(&mut lines, ram, pad, y + row, digit_width))
+                .max(pad + canvas.width("■FPS 999", false))
+                .max(pad + canvas.width("■RAM 100%", false));
+            let right_x = left_right + canvas.width(" ", false);
+            width = canvas
+                .push_metric(&mut lines, gpu, right_x, y, digit_width)
+                .max(canvas.push_metric(&mut lines, cpu, right_x, y + row, digit_width))
+                + pad;
             if width > area.width() {
                 self.hide();
                 return;
@@ -1187,8 +1193,11 @@ impl Panel {
             let icon = device.kind.glyph();
             let icon_width = canvas.width(icon, true).max(height);
             let text = device.text();
-            let text_width = canvas.width(&text, false).max(canvas.width("100%", false));
-            let required = 3 * pad + icon_width + text_width;
+            let text_width = canvas.width(&text, false);
+            let slot_width = canvas
+                .number_width(&text, digit_width)
+                .max(canvas.width("100%", false));
+            let required = 3 * pad + icon_width + slot_width;
             if width + required > area.width() {
                 break;
             }
@@ -1202,7 +1211,7 @@ impl Panel {
             });
             lines.push(Draw {
                 text,
-                x: x + icon_width + pad,
+                x: x + icon_width + pad + slot_width - text_width,
                 y: line_y,
                 icon: false,
             });
@@ -1271,7 +1280,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ribbon_reserves_the_same_width_for_single_and_double_digit_readings() {
+    fn readings_reserve_the_same_width_for_single_and_double_digits() {
         let canvas = Canvas::new(null_mut(), 13, CLEARTYPE_QUALITY).unwrap();
         let digit = canvas.digit_width();
         assert!(digit > 0);
@@ -1287,6 +1296,11 @@ mod tests {
             );
         }
         assert!(canvas.number_width("100%", digit) >= canvas.width("100%", false));
+
+        let taskbar = Canvas::new(null_mut(), 12, ANTIALIASED_QUALITY).unwrap();
+        let digit = taskbar.digit_width();
+        let width = |label| taskbar.push_metric(&mut Vec::new(), label, 0, 0, digit);
+        assert_eq!(width("■GPU 9%,9℃"), width("■GPU 10%,10℃"));
     }
 
     #[test]

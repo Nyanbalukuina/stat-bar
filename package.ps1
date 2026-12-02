@@ -10,6 +10,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Unable to read Cargo package metadata.' }
     $metadata = $metadataJson | ConvertFrom-Json
 
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $project = $metadata.packages | Where-Object name -EQ 'statbar' | Select-Object -First 1
     $distribution = "StatBar-$($project.version)-windows-x64"
